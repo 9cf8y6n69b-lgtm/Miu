@@ -13,7 +13,7 @@ const { SoundCloudExtractor, AttachmentExtractor } = require('@discord-player/ex
 const youtubedl = require('youtube-dl-exec');
 
 const TMP = path.join(os.tmpdir(), 'musicbot');
-const MAX_UPLOAD = 10 * 1024 * 1024;
+const IDLE_LIMIT = 5 * 60_000;
 const NOT_FOUND = 'ما لقيت الأغنية، جرب رابط تيك توك أو X';
 
 fs.rmSync(TMP, { recursive: true, force: true });
@@ -32,13 +32,13 @@ const isDomain = (host, list) => list.some((d) => host === d || host.endsWith(`.
 
 // تحميل واحد في كل مرة لكل البوتات، لأن yt-dlp و ffmpeg أكثر شي يستهلك
 let lastDownload = Promise.resolve();
-function download(url, video = false) {
-  const job = lastDownload.then(() => runDownload(url, video));
+function download(url) {
+  const job = lastDownload.then(() => runDownload(url));
   lastDownload = job.catch(() => {});
   return job;
 }
 
-async function runDownload(url, video) {
+async function runDownload(url) {
   const id = randomUUID();
   const flags = {
     output: path.join(TMP, `${id}.%(ext)s`),
@@ -47,8 +47,7 @@ async function runDownload(url, video) {
     dumpSingleJson: true,
     noSimulate: true,
   };
-  if (video) flags.format = 'best[ext=mp4][filesize<10M]/best[ext=mp4]/best';
-  else Object.assign(flags, { extractAudio: true, audioFormat: 'mp3' });
+  flags.format = 'bestaudio/best';
 
   const cleanup = () => {
     for (const f of fs.readdirSync(TMP)) {
@@ -73,49 +72,22 @@ async function runDownload(url, video) {
 }
 
 // يرجع المقطع المحمل، أو null إذا ما لقى شي
-async function fetchSong(query, video) {
+async function fetchSong(query) {
   const host = hostOf(query);
   if (host) {
     if (!isDomain(host, ['tiktok.com', 'x.com', 'twitter.com', 'soundcloud.com'])) return null;
-    return download(query, video);
+    return download(query);
   }
   const result = await player.search(query, { searchEngine: QueryType.SOUNDCLOUD_SEARCH });
   // نجرب أول ٣ نتائج لأن بعضها محمي وما يتحمل
   for (const track of result.tracks.slice(0, 3)) {
     try {
-      return await download(track.url, video);
+      return await download(track.url);
     } catch (err) {
       console.error('فشل تحميل', track.url, err.message);
     }
   }
   return null;
-}
-
-/* ---------- زر MP3 ---------- */
-const mp3Links = new Map();
-
-function mp3Id(url) {
-  const id = randomUUID();
-  mp3Links.set(id, url);
-  if (mp3Links.size > 500) mp3Links.delete(mp3Links.keys().next().value);
-  return `mp3:${id}`;
-}
-
-async function sendMp3(i) {
-  const url = mp3Links.get(i.customId.slice(4));
-  if (!url) return i.reply({ content: 'انتهى الزر', flags: MessageFlags.Ephemeral });
-  await i.deferReply();
-  let song;
-  try {
-    song = await download(url);
-    if (fs.statSync(song.file).size > MAX_UPLOAD) return await i.editReply('الملف أكبر من 10MB');
-    await i.editReply({ files: [{ attachment: song.file, name: 'audio.mp3' }] });
-  } catch (err) {
-    console.error(err);
-    await i.editReply('ما قدرت أحمل المقطع').catch(() => {});
-  } finally {
-    if (song) fs.rmSync(song.file, { force: true });
-  }
 }
 
 /* ---------- الأوامر ---------- */
@@ -125,9 +97,7 @@ const prefixes = new Map(); // تنمسح إذا أعيد تشغيل البوت
 const commands = [
   new SlashCommandBuilder().setName('play').setDescription('شغل أغنية أو رابط')
     .addStringOption((o) => o.setName('query').setDescription('اسم الأغنية أو رابط تيك توك / X / ساوند')
-      .setRequired(true).setAutocomplete(true))
-    .addStringOption((o) => o.setName('send').setDescription('أرسلها كملف بدل التشغيل')
-      .addChoices({ name: 'فيديو', value: 'video' }, { name: 'صوت', value: 'audio' })),
+      .setRequired(true).setAutocomplete(true)),
   new SlashCommandBuilder().setName('prefix').setDescription('غير البريفكس')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .addStringOption((o) => o.setName('new').setDescription('البريفكس الجديد')
@@ -192,7 +162,7 @@ function startBot({ n, token, botId, home: HOME }) {
   const text = (content) => new TextDisplayBuilder().setContent(content);
 
   // لوحة Components V2
-  function panelView(queue, track, mp3, closed = false) {
+  function panelView(queue, track, closed = false) {
     const meta = track.metadata ?? {};
     const title = `### ${meta.title ?? track.title}`;
     const box = new ContainerBuilder();
@@ -218,7 +188,6 @@ function startBot({ n, token, botId, home: HOME }) {
       row(button('p:back', '⏪ ترجيع'), button('p:forward', '⏩ تقديم'), button('p:repeat', '🔁 تكرار')),
       row(button('p:down', '🔉 قصر الصوت'), button('p:up', '🔊 طول الصوت'), button('p:next', '⏭️ تغيير')),
     );
-    if (mp3) box.addActionRowComponents(row(button(mp3, '⬇️ أرسل MP3')));
     return box;
   }
 
@@ -227,7 +196,7 @@ function startBot({ n, token, botId, home: HOME }) {
     if (!panel) return;
     clearInterval(panel.timer);
     panels.delete(guildId);
-    panel.message.edit({ components: [panelView(null, panel.track, null, true)] }).catch(() => {});
+    panel.message.edit({ components: [panelView(null, panel.track, true)] }).catch(() => {});
   }
 
   player.events.on('playerStart', async (queue, track) => {
@@ -237,20 +206,19 @@ function startBot({ n, token, botId, home: HOME }) {
     closePanel(id);
     try {
       const meta = track.metadata ?? {};
-      const mp3 = meta.url && mp3Id(meta.url);
       const message = await queue.metadata.channel.send({
-        components: [panelView(queue, track, mp3)],
+        components: [panelView(queue, track)],
         flags: MessageFlags.IsComponentsV2,
       });
       let busy = false;
       const timer = setInterval(async () => {
         if (busy || !queue.currentTrack || queue.node.isPaused()) return;
         busy = true;
-        await message.edit({ components: [panelView(queue, queue.currentTrack, mp3)] }).catch(() => {});
+        await message.edit({ components: [panelView(queue, queue.currentTrack)] }).catch(() => {});
         busy = false;
       }, 10_000);
       closePanel(id);
-      panels.set(id, { message, timer, track, mp3, trackId: track.id });
+      panels.set(id, { message, timer, track, trackId: track.id });
     } catch (err) {
       console.error(err);
     }
@@ -296,7 +264,7 @@ function startBot({ n, token, botId, home: HOME }) {
     }
     const panel = panels.get(i.guildId);
     if (queue.currentTrack && panel) {
-      await i.editReply({ components: [panelView(queue, queue.currentTrack, panel.mp3)] });
+      await i.editReply({ components: [panelView(queue, queue.currentTrack)] });
     }
   }
 
@@ -312,33 +280,24 @@ function startBot({ n, token, botId, home: HOME }) {
 
   // respond: دالة ترد على أمر السلاش أو رسالة البريفكس
   async function handlePlay(request) {
-    const { guild, member, textChannel, query, send, respond } = request;
+    const { guild, member, textChannel, query, respond } = request;
     const channel = member.voice.channel;
     const botChannel = guild.members.me.voice.channelId;
     const playing = player.nodes.get(guild.id)?.currentTrack;
 
-    if (!send && !channel) return respond('ادخل روم صوتي أول');
-    if (!send && playing && botChannel !== channel.id) return respond('أنا مشغول في روم ثاني');
-    if (!send && request.viaPrefix && HOME && botChannel && botChannel !== HOME && botChannel !== channel.id) {
+    if (!channel) return respond('ادخل روم صوتي أول');
+    if (playing && botChannel !== channel.id) return respond('أنا مشغول في روم ثاني');
+    if (request.viaPrefix && HOME && botChannel && botChannel !== HOME && botChannel !== channel.id) {
       return respond('كل البوتات محجوزة، اسحب واحد من اللوحة');
     }
 
     let song;
     try {
-      song = await fetchSong(query, send === 'video');
+      song = await fetchSong(query);
     } catch (err) {
       console.error(err);
     }
     if (!song) return respond(NOT_FOUND);
-
-    if (send) {
-      try {
-        if (fs.statSync(song.file).size > MAX_UPLOAD) return await respond('الملف أكبر من 10MB');
-        return await respond({ files: [song.file] });
-      } finally {
-        fs.rmSync(song.file, { force: true });
-      }
-    }
 
     // لو كان فاضي في رومه، ينتقل لروم الطالب (قبل حفظ الملف لأن الحذف يمسح الملفات)
     const idle = player.nodes.get(guild.id);
@@ -394,7 +353,6 @@ function startBot({ n, token, botId, home: HOME }) {
       member: i.member,
       textChannel: i.channel,
       query: i.options.getString('query').trim(),
-      send: i.options.getString('send'),
       respond: (m) => i.editReply(m),
     });
   }
@@ -458,7 +416,6 @@ function startBot({ n, token, botId, home: HOME }) {
     try {
       if (i.isAutocomplete()) await suggest(i);
       else if ((i.isStringSelectMenu() || i.isButton()) && i.customId.startsWith('pull')) await pull(i);
-      else if (i.isButton() && i.customId.startsWith('mp3:')) await sendMp3(i);
       else if (i.isButton() && i.customId.startsWith('p:')) await control(i);
       else if (i.isChatInputCommand()) await slash(i);
     } catch (err) {
@@ -508,6 +465,29 @@ function startBot({ n, token, botId, home: HOME }) {
       return !b.isBusy(msg.guildId) && (!b.home || !at || at === b.home);
     });
     return (free ?? present[0])?.client === client;
+  }
+
+  // موقف مؤقت أو ما فيه أحد يسمع لمدة ٥ دقايق: نوقف التشغيل ويبقى البوت في الروم
+  const idleSince = new Map();
+
+  function sleepIdle() {
+    for (const guild of client.guilds.cache.values()) {
+      const queue = player.nodes.get(guild.id);
+      const unused = queue?.currentTrack
+        && (queue.node.isPaused() || !queue.channel?.members.some((m) => !m.user.bot));
+      if (!unused) {
+        idleSince.delete(guild.id);
+        continue;
+      }
+      if (!idleSince.has(guild.id)) idleSince.set(guild.id, Date.now());
+      if (Date.now() - idleSince.get(guild.id) < IDLE_LIMIT) continue;
+      idleSince.delete(guild.id);
+      queue.setRepeatMode(QueueRepeatMode.OFF);
+      queue.tracks.clear();
+      queue.node.stop();
+      closePanel(guild.id);
+      for (const file of guildFiles.get(guild.id) ?? []) removeFile(guild.id, file);
+    }
   }
 
   let checking = false;
@@ -586,6 +566,7 @@ function startBot({ n, token, botId, home: HOME }) {
     }
     await stayHome();
     setInterval(stayHome, 15_000);
+    setInterval(sleepIdle, 30_000);
   });
 
   registry.set(botId, { client, home: HOME, isBusy, moveHere });
