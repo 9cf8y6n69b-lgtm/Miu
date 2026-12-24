@@ -36,6 +36,9 @@ function removeAll(guildId) {
   for (const file of guildFiles.get(guildId) ?? []) removeFile(guildId, file);
 }
 
+// تشخيص الصوت
+player.events.on('debug', (queue, msg) => console.log('[queue]', msg));
+player.events.on('playerStart', (queue, track) => console.log('بدأ التشغيل:', track.title, track.duration));
 player.events.on('playerFinish', (queue, track) => removeFile(queue.guild.id, track.metadata?.file));
 player.events.on('playerSkip', (queue, track) => removeFile(queue.guild.id, track.metadata?.file));
 player.events.on('emptyQueue', (queue) => removeAll(queue.guild.id));
@@ -48,7 +51,7 @@ player.events.on('playerError', (queue, err, track) => {
 
 const commands = [
   new SlashCommandBuilder().setName('play').setDescription('شغل من ساوند كلاود')
-    .addStringOption((o) => o.setName('query').setDescription('اسم المقطع أو رابطه').setRequired(true)),
+    .addStringOption((o) => o.setName('query').setDescription('اسم المقطع أو رابطه').setRequired(true).setAutocomplete(true)),
   new SlashCommandBuilder().setName('clip').setDescription('مقطع من تيك توك أو X')
     .addStringOption((o) => o.setName('url').setDescription('الرابط').setRequired(true))
     .addStringOption((o) => o.setName('mode').setDescription('وش تبي؟').setRequired(true)
@@ -98,6 +101,7 @@ client.once('clientReady', async () => {
   await player.extractors.register(SoundCloudExtractor, {});
   await player.extractors.register(AttachmentExtractor, {});
   await client.application.commands.set(commands);
+  console.log(player.scanDeps());
   console.log(`شغال باسم ${client.user.tag}`);
 });
 
@@ -131,7 +135,20 @@ async function sendMp3(i) {
   }
 }
 
+// قائمة نتائج ساوند كلاود أثناء الكتابة
+async function suggest(i) {
+  const q = i.options.getFocused().trim();
+  if (q.length < 2 || q.startsWith('http')) return i.respond([]);
+  const result = await player.search(q, { searchEngine: QueryType.SOUNDCLOUD_SEARCH });
+  const choices = result.tracks
+    .filter((t) => t.url.length <= 100)
+    .slice(0, 10)
+    .map((t) => ({ name: `${t.duration} | ${t.title}`.slice(0, 100), value: t.url }));
+  return i.respond(choices);
+}
+
 client.on('interactionCreate', async (i) => {
+  if (i.isAutocomplete()) return suggest(i).catch(console.error);
   if (i.isButton() && i.customId.startsWith('mp3:')) {
     return sendMp3(i).catch(console.error);
   }
