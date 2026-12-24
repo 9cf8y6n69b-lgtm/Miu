@@ -5,7 +5,8 @@ const http = require('node:http');
 const { randomUUID } = require('node:crypto');
 const {
   Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags,
-  ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, ContainerBuilder, SectionBuilder,
+  TextDisplayBuilder, ThumbnailBuilder, SeparatorBuilder, PermissionFlagsBits,
 } = require('discord.js');
 const { Player, QueryType, QueueRepeatMode } = require('discord-player');
 const { SoundCloudExtractor, AttachmentExtractor } = require('@discord-player/extractor');
@@ -19,7 +20,10 @@ fs.rmSync(TMP, { recursive: true, force: true });
 fs.mkdirSync(TMP, { recursive: true });
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  intents: [
+    GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent,
+  ],
 });
 const player = new Player(client);
 
@@ -141,47 +145,40 @@ function progress(queue, total) {
   return `\u200E${bar}\n${clock(done)} / ${clock(total)} • الباقي ${clock(total - done)}`;
 }
 
-function embed(queue) {
-  const track = queue.currentTrack;
-  const meta = track.metadata ?? {};
-  const e = new EmbedBuilder()
-    .setColor(0x5865f2)
-    .setTitle(meta.title ?? track.title)
-    .setDescription(progress(queue, meta.duration))
-    .addFields(
-      { name: 'الحالة', value: queue.node.isPaused() ? '⏸️ موقف مؤقت' : '▶️ شغال', inline: true },
-      { name: 'الصوت', value: `${queue.node.volume}%`, inline: true },
-      { name: 'التكرار', value: queue.repeatMode === QueueRepeatMode.TRACK ? 'مفعل' : 'مطفي', inline: true },
-      { name: 'بالانتظار', value: String(queue.tracks.size), inline: true },
-    );
-  if (meta.thumbnail?.startsWith('http')) e.setThumbnail(meta.thumbnail);
-  return e;
-}
-
-const button = (id, label, style = ButtonStyle.Secondary) =>
-  new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
+const button = (id, label) =>
+  new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(ButtonStyle.Secondary);
 const row = (...items) => new ActionRowBuilder().addComponents(...items);
+const text = (content) => new TextDisplayBuilder().setContent(content);
 
-function controls(mp3) {
-  const rows = [
-    row(
-      button('p:play', '▶️ تشغيل', ButtonStyle.Success),
-      button('p:pause', '⏸️ وقف مؤقت'),
-      button('p:stop', '⏹️ إيقاف', ButtonStyle.Danger),
-    ),
-    row(
-      button('p:back', '⏪ ترجيع'),
-      button('p:forward', '⏩ تقديم'),
-      button('p:repeat', '🔁 تكرار'),
-    ),
-    row(
-      button('p:down', '🔉 قصر الصوت'),
-      button('p:up', '🔊 طول الصوت'),
-      button('p:next', '⏭️ تغيير'),
-    ),
-  ];
-  if (mp3) rows.push(row(button(mp3, '⬇️ أرسل MP3')));
-  return rows;
+// لوحة Components V2
+function panelView(queue, track, mp3, closed = false) {
+  const meta = track.metadata ?? {};
+  const title = `### ${meta.title ?? track.title}`;
+  const box = new ContainerBuilder();
+
+  if (meta.thumbnail?.startsWith('http')) {
+    box.addSectionComponents(new SectionBuilder()
+      .addTextDisplayComponents(text(title))
+      .setThumbnailAccessory(new ThumbnailBuilder().setURL(meta.thumbnail)));
+  } else {
+    box.addTextDisplayComponents(text(title));
+  }
+  if (closed) return box.addTextDisplayComponents(text('انتهى التشغيل'));
+
+  const status = queue.node.isPaused() ? '⏸️ موقف' : '▶️ شغال';
+  const repeat = queue.repeatMode === QueueRepeatMode.TRACK ? 'مفعل' : 'مطفي';
+  box.addTextDisplayComponents(
+    text(progress(queue, meta.duration)),
+    text(`${status} • الصوت ${queue.node.volume}% • التكرار ${repeat} • بالانتظار ${queue.tracks.size}`),
+  );
+  box.addSeparatorComponents(new SeparatorBuilder());
+  box.addActionRowComponents(
+    row(button('p:play', '▶️ تشغيل'), button('p:pause', '⏸️ وقف مؤقت'), button('p:stop', '⏹️ إيقاف')),
+    row(button('p:back', '⏪ ترجيع'), button('p:forward', '⏩ تقديم'), button('p:repeat', '🔁 تكرار')),
+    row(button('p:down', '🔉 قصر الصوت'), button('p:up', '🔊 طول الصوت'), button('p:next', '⏭️ تغيير')),
+  );
+  if (mp3) box.addActionRowComponents(row(button(mp3, '⬇️ أرسل MP3')));
+  return box;
 }
 
 function closePanel(guildId) {
@@ -189,7 +186,7 @@ function closePanel(guildId) {
   if (!panel) return;
   clearInterval(panel.timer);
   panels.delete(guildId);
-  panel.message.edit({ components: [] }).catch(() => {});
+  panel.message.edit({ components: [panelView(null, panel.track, null, true)] }).catch(() => {});
 }
 
 player.events.on('playerStart', async (queue, track) => {
@@ -199,19 +196,20 @@ player.events.on('playerStart', async (queue, track) => {
   closePanel(id);
   try {
     const meta = track.metadata ?? {};
+    const mp3 = meta.url && mp3Id(meta.url);
     const message = await queue.metadata.channel.send({
-      embeds: [embed(queue)],
-      components: controls(meta.url && mp3Id(meta.url)),
+      components: [panelView(queue, track, mp3)],
+      flags: MessageFlags.IsComponentsV2,
     });
     let busy = false;
     const timer = setInterval(async () => {
       if (busy || !queue.currentTrack || queue.node.isPaused()) return;
       busy = true;
-      await message.edit({ embeds: [embed(queue)] }).catch(() => {});
+      await message.edit({ components: [panelView(queue, queue.currentTrack, mp3)] }).catch(() => {});
       busy = false;
     }, 7_000);
     closePanel(id);
-    panels.set(id, { message, timer, trackId: track.id });
+    panels.set(id, { message, timer, track, mp3, trackId: track.id });
   } catch (err) {
     console.error(err);
   }
@@ -255,16 +253,26 @@ async function control(i) {
   if (action === 'repeat') {
     queue.setRepeatMode(queue.repeatMode === QueueRepeatMode.TRACK ? QueueRepeatMode.OFF : QueueRepeatMode.TRACK);
   }
-  if (queue.currentTrack) await i.editReply({ embeds: [embed(queue)] });
+  const panel = panels.get(i.guildId);
+  if (queue.currentTrack && panel) {
+    await i.editReply({ components: [panelView(queue, queue.currentTrack, panel.mp3)] });
+  }
 }
 
 /* ---------- الأوامر ---------- */
+const DEFAULT_PREFIX = process.env.PREFIX || '!';
+const prefixes = new Map(); // تنمسح إذا أعيد تشغيل البوت
+
 const commands = [
   new SlashCommandBuilder().setName('play').setDescription('شغل أغنية أو رابط')
     .addStringOption((o) => o.setName('query').setDescription('اسم الأغنية أو رابط تيك توك / X / ساوند')
       .setRequired(true).setAutocomplete(true))
     .addStringOption((o) => o.setName('send').setDescription('أرسلها كملف بدل التشغيل')
       .addChoices({ name: 'فيديو', value: 'video' }, { name: 'صوت', value: 'audio' })),
+  new SlashCommandBuilder().setName('prefix').setDescription('غير البريفكس')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addStringOption((o) => o.setName('new').setDescription('البريفكس الجديد')
+      .setRequired(true).setMaxLength(5)),
 ].map((c) => c.setDMPermission(false).toJSON());
 
 async function suggest(i) {
@@ -277,15 +285,13 @@ async function suggest(i) {
     .map((t) => ({ name: `${t.duration} | ${t.title}`.slice(0, 100), value: t.url })));
 }
 
-async function play(i) {
-  await i.deferReply();
-  const query = i.options.getString('query').trim();
-  const send = i.options.getString('send');
-  const channel = i.member.voice.channel;
-  const botChannel = i.guild.members.me.voice.channelId;
+// respond: دالة ترد على أمر السلاش أو رسالة البريفكس
+async function play({ guild, member, textChannel, query, send, respond }) {
+  const channel = member.voice.channel;
+  const botChannel = guild.members.me.voice.channelId;
 
-  if (!send && !channel) return i.editReply('ادخل روم صوتي أول');
-  if (!send && botChannel && botChannel !== channel.id) return i.editReply('أنا في روم ثاني');
+  if (!send && !channel) return respond('ادخل روم صوتي أول');
+  if (!send && botChannel && botChannel !== channel.id) return respond('أنا في روم ثاني');
 
   let song;
   try {
@@ -293,41 +299,101 @@ async function play(i) {
   } catch (err) {
     console.error(err);
   }
-  if (!song) return i.editReply(NOT_FOUND);
+  if (!song) return respond(NOT_FOUND);
 
   if (send) {
     try {
-      if (fs.statSync(song.file).size > MAX_UPLOAD) return await i.editReply('الملف أكبر من 10MB');
-      return await i.editReply({ files: [song.file] });
+      if (fs.statSync(song.file).size > MAX_UPLOAD) return await respond('الملف أكبر من 10MB');
+      return await respond({ files: [song.file] });
     } finally {
       fs.rmSync(song.file, { force: true });
     }
   }
 
-  keepFile(i.guildId, song.file);
+  keepFile(guild.id, song.file);
   try {
     const result = await player.search(song.file, { searchEngine: QueryType.FILE });
     if (!result.hasTracks()) throw new Error('unreadable file');
     result.tracks[0].setMetadata(song);
     await player.play(channel, result, {
       nodeOptions: {
-        metadata: { channel: i.channel },
+        metadata: { channel: textChannel },
         leaveOnEnd: true,
         leaveOnEndCooldown: 60_000,
         leaveOnEmpty: true,
       },
     });
-    await i.editReply(`🎵 أضفت: ${song.title}`);
+    await respond(`🎵 أضفت: ${song.title}`);
   } catch (err) {
-    removeFile(i.guildId, song.file);
+    removeFile(guild.id, song.file);
     throw err;
   }
 }
+
+async function slash(i) {
+  if (i.commandName === 'prefix') {
+    const value = i.options.getString('new').trim();
+    if (!value || value.startsWith('/')) return i.reply({ content: 'بريفكس غير صالح', flags: MessageFlags.Ephemeral });
+    prefixes.set(i.guildId, value);
+    return i.reply(`البريفكس صار \`${value}\``);
+  }
+  if (i.commandName !== 'play') return;
+  await i.deferReply();
+  return play({
+    guild: i.guild,
+    member: i.member,
+    textChannel: i.channel,
+    query: i.options.getString('query').trim(),
+    send: i.options.getString('send'),
+    respond: (m) => i.editReply(m),
+  });
+}
+
+client.on('messageCreate', async (msg) => {
+  if (msg.author.bot || !msg.inGuild()) return;
+  const prefix = prefixes.get(msg.guildId) ?? DEFAULT_PREFIX;
+  if (!msg.content.startsWith(prefix)) return;
+  const [name = '', ...args] = msg.content.slice(prefix.length).trim().split(/\s+/);
+  const cmd = name.toLowerCase();
+  const query = args.join(' ');
+
+  try {
+    if (['play', 'p', 'شغل'].includes(cmd)) {
+      if (!query) return await msg.reply(`اكتب: ${prefix}شغل اسم الأغنية`);
+      const wait = await msg.reply('⏳ أدور عليها...');
+      return await play({
+        guild: msg.guild,
+        member: msg.member,
+        textChannel: msg.channel,
+        query,
+        respond: (m) => wait.edit(m),
+      });
+    }
+
+    const actions = {
+      skip: 'next', 'تخطي': 'next', stop: 'stop', 'ايقاف': 'stop',
+      pause: 'pause', 'وقف': 'pause', resume: 'play', 'كمل': 'play',
+    };
+    if (!Object.hasOwn(actions, cmd)) return;
+    const queue = player.nodes.get(msg.guildId);
+    if (!queue?.currentTrack) return await msg.reply('ما فيه شي شغال');
+    if (msg.member.voice.channelId !== queue.channel?.id) return await msg.reply('ادخل نفس الروم أول');
+    if (actions[cmd] === 'next') queue.node.skip();
+    if (actions[cmd] === 'stop') queue.delete();
+    if (actions[cmd] === 'pause') queue.node.setPaused(true);
+    if (actions[cmd] === 'play') queue.node.setPaused(false);
+    await msg.react('✅');
+  } catch (err) {
+    console.error(err);
+    await msg.reply('صار خطأ، جرب مرة ثانية').catch(() => {});
+  }
+});
 
 client.once('clientReady', async () => {
   await player.extractors.register(SoundCloudExtractor, {});
   await player.extractors.register(AttachmentExtractor, {});
   await client.application.commands.set(commands);
+  console.log(player.scanDeps());
   console.log(`شغال باسم ${client.user.tag}`);
 });
 
@@ -337,7 +403,7 @@ client.on('interactionCreate', async (i) => {
     if (i.isAutocomplete()) await suggest(i);
     else if (i.isButton() && i.customId.startsWith('mp3:')) await sendMp3(i);
     else if (i.isButton() && i.customId.startsWith('p:')) await control(i);
-    else if (i.isChatInputCommand() && i.commandName === 'play') await play(i);
+    else if (i.isChatInputCommand()) await slash(i);
   } catch (err) {
     console.error(err);
     if (i.isAutocomplete()) return;

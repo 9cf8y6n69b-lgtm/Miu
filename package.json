@@ -2,15 +2,21 @@
   "name": "music-bot",
   "version": "1.0.0",
   "main": "index.js",
-  "scripts": { "start": "node index.js" },
-  "engines": { "node": ">=22.12" },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
   "dependencies": {
     "@discord-player/extractor": "^7.2.0",
-    "@discordjs/voice": "^0.19.0",
     "discord-player": "^7.2.0",
     "discord.js": "^14.25.0",
     "mediaplex": "^1.0.0",
-    "youtube-dl-exec": "^3.0.0"
+    "youtube-dl-exec": "^3.0.0",
+    "@snazzah/davey": "0.1.12"
   },
-  "overrides": { "@discordjs/voice": "$@discordjs/voice" }
+  "overrides": {
+    "@snazzah/davey": "$@snazzah/davey"
+  }
 }
